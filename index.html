@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>智慧校園鳥類聲音辨識與數據記錄系統 (CEGOS)</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-wasm@latest/dist/tf-backend-wasm.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/speech-commands@latest/dist/speech-commands.min.js"></script>
+    
+    <style>
+        body { font-family: Arial, sans-serif; display: flex; flex-direction: column; align-items: center; margin: 20px; background-color: #f4f4f4; }
+        .title { color: #004d40; margin-bottom: 10px; }
+        #label-container { width: 100%; max-width: 400px; text-align: left; background-color: white; padding: 15px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .prediction-item { margin-bottom: 5px; padding: 5px; border-bottom: 1px dashed #ccc; }
+        .confidence-bar { height: 15px; background-color: #e0e0e0; border-radius: 4px; margin-top: 5px; }
+        .confidence-fill { height: 100%; background-color: #4caf50; border-radius: 4px; transition: width 0.3s; }
+        #status { margin-top: 15px; font-weight: bold; color: #d32f2f; }
+        .log-info { margin-top: 10px; font-size: 0.9em; color: #333; }
+        .controls { margin-bottom: 20px; }
+        .controls button { padding: 10px 20px; font-size: 16px; cursor: pointer; background-color: #00796b; color: white; border: none; border-radius: 5px; margin: 0 5px; }
+        #audio-status { margin-top: 10px; color: #00796b; }
+    </style>
+</head>
+<body>
+    <h1 class="title">智慧校園鳥類聲音辨識與數據記錄系統</h1>
+    <p>
+        <span id="status">程式碼載入中...</span>
+    </p>
+
+    <div class="controls">
+        <button type="button" id="startButton">啟動聲音辨識 (Start)</button>
+        <div id="audio-status"></div>
+    </div>
+    
+    <div id="label-container"></div>
+    
+    <div class="log-info">
+        <p>地點：<input type="text" id="location-input" value="生態池" placeholder="輸入辨識地點"></p>
+        <p>記錄門檻：準確度 > 80% 才會記錄到 Google Sheets。</p>
+        <p id="last-log-time">上次數據記錄時間: 無</p>
+    </div>
+    
+    <script type="text/javascript">
+        // -----------------------------------------------------------
+        // 🚨 TODO 1: 請替換成您的 Teachable Machine 聲音專案網址！
+        // -----------------------------------------------------------
+        const modelURL = "https://teachablemachine.withgoogle.com/models/iGSv391y9/"; 
+        // 🚨 TODO 2: 請替換成您部署 App Script 後得到的【網頁應用程式 URL】
+        // -----------------------------------------------------------
+        const appsScriptURL = "https://script.google.com/macros/s/AKfycbxl9LIPvKMenJrY69Q5kARYraOKcTMSPAQqlipBFs_L4lqFIUEmqPjn1C3otUXX7osrxA/exec";
+        // -----------------------------------------------------------
+
+        let recognizer, labelContainer;
+        let maxPredictions = 0; 
+
+        // 1. 載入模型和啟動麥克風 (使用 speech-commands 邏輯)
+        async function init() {
+            try {
+                if (recognizer) {
+                    recognizer.stopListening();
+                }
+
+                document.getElementById("status").textContent = "模型載入中... (正在下載檔案)";
+
+                const URL = modelURL;
+                const modelPath = URL + 'model.json';
+                
+                // 🚨 使用 speechCommands.create() 創建辨識器
+                const customModel = await speechCommands.create(
+                    'BROWSER_FFT', 
+                    undefined, 
+                    modelPath, 
+                    URL + 'metadata.json' 
+                );
+
+                recognizer = customModel;
+                await recognizer.ensureModelLoaded();
+
+                // 獲取分類數量並初始化標籤容器 (邏輯不變)
+                // 🚨 注意：speech-commands 使用 wordLabels() 獲取標籤
+                maxPredictions = recognizer.wordLabels().length;
+                labelContainer = document.getElementById("label-container");
+                labelContainer.innerHTML = ''; 
+                for (let i = 0; i < maxPredictions; i++) {
+                    labelContainer.appendChild(document.createElement("div"));
+                }
+
+                document.getElementById("status").textContent = "模型載入成功，正在請求麥克風權限...";
+
+                // 2. 啟動聆聽和辨識 (參數略有調整)
+                recognizer.listen(
+                    result => {
+                        // 轉換結果格式給 predict()
+                        const scores = result.scores;
+                        const predictionResult = { scores: scores.map((score, index) => score) };
+                        predict(predictionResult);
+                    }, 
+                    {
+                        overlapFactor: 0.5,
+                        includeSpectrogram: true,
+                        probabilityThreshold: 0.75,
+                        suppressionTimeMillis: 500, // 抑制重複辨識的時間 (毫秒)
+                    }
+                );
+
+                document.getElementById("status").textContent = "🟢 聲音辨識已啟動！";
+                document.getElementById("audio-status").textContent = "麥克風正在聆聽中...";
+
+            } catch (error) {
+                document.getElementById("status").textContent = `🚨 啟動失敗！原因: ${error.message}`;
+                console.error("初始化錯誤:", error);
+            }
+        }
+
+        // 3. 處理預測結果 (新的標籤獲取方式)
+        async function predict(result) {
+            // 🚨 使用 wordLabels() 獲取標籤
+            const classLabels = recognizer.wordLabels();
+            const prediction = result.scores; 
+            
+            if (prediction.every(score => score < 0.1)) return; 
+
+            let maxConfidence = 0;
+            let predictedSpecies = '';
+            
+            for (let i = 0; i < maxPredictions; i++) {
+                const confidence = prediction[i];
+                const className = classLabels[i];
+                
+                const itemDiv = labelContainer.childNodes[i];
+                itemDiv.className = 'prediction-item';
+                itemDiv.innerHTML = `<strong>${className}</strong>: ${(confidence * 100).toFixed(1)}%
+                    <div class="confidence-bar"><div class="confidence-fill" style="width: ${confidence * 100}%;"></div></div>`;
+
+                if (className !== '_unknown_' && className !== '_background_noise_' && confidence > maxConfidence) {
+                    maxConfidence = confidence;
+                    predictedSpecies = className;
+                }
+            }
+
+            const LOG_THRESHOLD = 0.8; 
+            if (maxConfidence > LOG_THRESHOLD) {
+                logToGoogleSheet(predictedSpecies, maxConfidence);
+            }
+        }
+
+        // 4. 傳送數據到 Google Apps Script (邏輯不變)
+        let isLogging = false; 
+        let lastLoggedSpecies = '';
+        let lastLogTime = 0;
+        const LOG_COOLDOWN = 5000; 
+
+        async function logToGoogleSheet(species, confidence) {
+            const currentTime = Date.now();
+            if (isLogging || (species === lastLoggedSpecies && (currentTime - lastLogTime) < LOG_COOLDOWN)) {
+                return;
+            }
+            
+            isLogging = true;
+            lastLoggedSpecies = species;
+            
+            const recordData = {
+                species: species,
+                confidence: confidence.toFixed(4),
+                location: document.getElementById("location-input").value || "未指定地點"
+            };
+
+            document.getElementById("status").textContent = `正在記錄數據: ${species}...`;
+
+            try {
+                await fetch(appsScriptURL, {
+                    method: 'POST',
+                    cache: 'no-cache',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(recordData)
+                });
+                
+                document.getElementById("status").textContent = `✅ 成功記錄: ${species} (${(confidence * 100).toFixed(1)}%)`;
+                lastLogTime = currentTime;
+                document.getElementById("last-log-time").textContent = `上次數據記錄時間: ${new Date().toLocaleTimeString()} - ${species}`;
+
+            } catch (error) {
+                document.getElementById("status").textContent = `數據記錄失敗！錯誤: ${error.message}`;
+                console.error("Apps Script 數據記錄錯誤:", error);
+            } finally {
+                isLogging = false;
+            }
+        }
+        
+        // 5. DOMContentLoaded 確保程式碼在元素載入後運行 (解決 init is not defined)
+        document.addEventListener('DOMContentLoaded', (event) => {
+            const startButton = document.getElementById('startButton');
+            if (startButton && typeof init === 'function') {
+                startButton.addEventListener('click', init);
+                document.getElementById("status").textContent = "程式載入成功，請點擊【啟動】按鈕。";
+            } else {
+                 document.getElementById("status").textContent = "🚨 嚴重錯誤：網頁元素或 JS 函式載入失敗。";
+            }
+        });
+    </script>
+</body>
+</html>
